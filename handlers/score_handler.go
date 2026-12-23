@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"gorm.io/gorm"
 )
 
 type scoreAssignmentRow struct {
@@ -106,6 +107,8 @@ func loadScoreAssignments(courseID string, assignmentType string) ([]scoreAssign
 		query += ` AND assignment_type = 'individual'`
 	case "assignment":
 		query += ` AND assignment_type = 'assignment'`
+	case "quiz":
+		query += ` AND assignment_type = 'quiz'`
 	case "permanent_group":
 		query += ` AND assignment_type = 'permanent_group'`
 	case "weekly_group":
@@ -126,25 +129,31 @@ func loadScoreAssignments(courseID string, assignmentType string) ([]scoreAssign
 	}
 
 	subItemsByAssignment := map[uint][]scoreSubItemRow{}
-	if len(assignmentIDs) > 0 {
-		var subItems []scoreSubItemRow
-		if err := config.DB.Raw(`
-			SELECT id, assignment_id, name, max_score, order_index
-			FROM assignment_sub_items
-			WHERE assignment_id IN ?
-			ORDER BY assignment_id ASC, order_index ASC, id ASC
-		`, assignmentIDs).Scan(&subItems).Error; err != nil {
-			return nil, nil, err
-		}
-		for _, item := range subItems {
-			subItemsByAssignment[item.AssignmentID] = append(subItemsByAssignment[item.AssignmentID], item)
-		}
+	subItems, err := loadScoreSubItems(config.DB, assignmentIDs)
+	if err != nil {
+		return nil, nil, err
 	}
-
+	for _, item := range subItems {
+		subItemsByAssignment[item.AssignmentID] = append(subItemsByAssignment[item.AssignmentID], item)
+	}
 	return assignments, subItemsByAssignment, nil
 }
 
-func loadScoreStudents(courseID string, sectionID string, query string) ([]scoreStudentRow, error) {
+func loadScoreSubItems(db *gorm.DB, assignmentIDs []uint) ([]scoreSubItemRow, error) {
+	if len(assignmentIDs) == 0 {
+		return nil, nil
+	}
+	var items []scoreSubItemRow
+	err := db.Raw(`
+		SELECT id, assignment_id, name, max_score, order_index
+		FROM assignment_sub_items
+		WHERE assignment_id IN ?
+		ORDER BY assignment_id ASC, order_index ASC, id ASC
+	`, assignmentIDs).Scan(&items).Error
+	return items, err
+}
+
+func loadScoreStudents(db *gorm.DB, courseID string, sectionID string, query string) ([]scoreStudentRow, error) {
 	sql := `
 		SELECT DISTINCT s.id, s.student_id, s.full_name, s.email, cs.section_no AS section_number
 		FROM course_sections cs
@@ -165,7 +174,7 @@ func loadScoreStudents(courseID string, sectionID string, query string) ([]score
 	sql += ` ORDER BY cs.section_no ASC, s.student_id ASC`
 
 	var students []scoreStudentRow
-	if err := config.DB.Raw(sql, args...).Scan(&students).Error; err != nil {
+	if err := db.Raw(sql, args...).Scan(&students).Error; err != nil {
 		return nil, err
 	}
 
@@ -210,13 +219,13 @@ func loadScoreGraderNames(userIDs []uint) (map[uint]string, error) {
 	return result, nil
 }
 
-func loadAssignmentLinkedSessions(assignment scoreAssignmentRow) ([]scoreLinkedSessionRow, error) {
+func loadAssignmentLinkedSessions(db *gorm.DB, assignment scoreAssignmentRow) ([]scoreLinkedSessionRow, error) {
 	sessionIDs := make([]uint, 0)
 	if assignment.LinkedAttendanceSessionID != nil {
 		sessionIDs = append(sessionIDs, *assignment.LinkedAttendanceSessionID)
 	}
 	var links []models.AssignmentAttendanceLink
-	if err := config.DB.Where("assignment_id = ?", assignment.ID).Find(&links).Error; err != nil {
+	if err := db.Where("assignment_id = ?", assignment.ID).Find(&links).Error; err != nil {
 		return nil, err
 	}
 	for _, link := range links {
@@ -228,7 +237,7 @@ func loadAssignmentLinkedSessions(assignment scoreAssignmentRow) ([]scoreLinkedS
 	}
 
 	var sessions []scoreLinkedSessionRow
-	if err := config.DB.Raw(`
+	if err := db.Raw(`
 		SELECT id, title, start_time, end_time
 		FROM attendance_sessions
 		WHERE id IN ?
@@ -239,7 +248,7 @@ func loadAssignmentLinkedSessions(assignment scoreAssignmentRow) ([]scoreLinkedS
 	return sessions, nil
 }
 
-func loadAttendanceStatusMap(sessionIDs []uint, studentIDs []uint) (map[uint]map[uint]string, error) {
+func loadAttendanceStatusMap(db *gorm.DB, sessionIDs []uint, studentIDs []uint) (map[uint]map[uint]string, error) {
 	result := map[uint]map[uint]string{}
 	if len(sessionIDs) == 0 || len(studentIDs) == 0 {
 		return result, nil
@@ -249,7 +258,7 @@ func loadAttendanceStatusMap(sessionIDs []uint, studentIDs []uint) (map[uint]map
 		StudentID           uint   `gorm:"column:student_id"`
 		Status              string `gorm:"column:status"`
 	}
-	if err := config.DB.Raw(`
+	if err := db.Raw(`
 		SELECT attendance_session_id, student_id, status
 		FROM attendance_records
 		WHERE attendance_session_id IN ? AND student_id IN ?
@@ -271,7 +280,7 @@ func buildScoreMatrixHandlerData(courseID string, sectionID string, assignmentTy
 		return nil, err
 	}
 
-	students, err := loadScoreStudents(courseID, sectionID, "")
+	students, err := loadScoreStudents(config.DB, courseID, sectionID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -718,7 +727,7 @@ func GetScoresHandler(c fiber.Ctx) error {
 		return c.Status(404).JSON(fiber.Map{"success": false, "message": "Assignment not found"})
 	}
 
-	students, err := loadScoreStudents(assignment.CourseID, "", "")
+	students, err := loadScoreStudents(config.DB, assignment.CourseID, "", "")
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "message": "Failed to load students"})
 	}
@@ -727,11 +736,10 @@ func GetScoresHandler(c fiber.Ctx) error {
 		studentIDs = append(studentIDs, student.ID)
 	}
 
-	_, subItemsByAssignment, err := loadScoreAssignments(assignment.CourseID, "")
+	subItems, err := loadScoreSubItems(config.DB, []uint{assignment.ID})
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "message": "Failed to load assignment sub-items"})
 	}
-	subItems := subItemsByAssignment[assignment.ID]
 
 	scoreRows, err := loadScoreRows([]uint{assignment.ID}, studentIDs)
 	if err != nil {
@@ -762,7 +770,7 @@ func GetScoresHandler(c fiber.Ctx) error {
 		}
 	}
 
-	linkedSessions, err := loadAssignmentLinkedSessions(assignment)
+	linkedSessions, err := loadAssignmentLinkedSessions(config.DB, assignment)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "message": "Failed to load linked attendance sessions"})
 	}
@@ -770,7 +778,7 @@ func GetScoresHandler(c fiber.Ctx) error {
 	for _, session := range linkedSessions {
 		sessionIDs = append(sessionIDs, session.ID)
 	}
-	attendanceMap, err := loadAttendanceStatusMap(sessionIDs, studentIDs)
+	attendanceMap, err := loadAttendanceStatusMap(config.DB, sessionIDs, studentIDs)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "message": "Failed to load attendance records"})
 	}
@@ -1058,7 +1066,7 @@ func SearchScoreStudentsHandler(c fiber.Ctx) error {
 	if courseID == "" {
 		return c.Status(400).JSON(fiber.Map{"success": false, "message": "course_id required"})
 	}
-	students, err := loadScoreStudents(courseID, "", c.Query("query"))
+	students, err := loadScoreStudents(config.DB, courseID, "", c.Query("query"))
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "message": "Failed to search students"})
 	}
@@ -1153,7 +1161,7 @@ func GetUngradedSummaryHandler(c fiber.Ctx) error {
 		return c.JSON(fiber.Map{"success": true, "data": fiber.Map{}})
 	}
 
-	students, err := loadScoreStudents(courseID, "", "")
+	students, err := loadScoreStudents(config.DB, courseID, "", "")
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "message": "Failed to load students"})
 	}
@@ -1461,7 +1469,7 @@ func SubmitGroupScoreHandler(c fiber.Ctx) error {
 		targetStudentIDs = uniqueScoreUintValues(filtered)
 	}
 
-	linkedSessions, err := loadAssignmentLinkedSessions(scoreAssignmentRow{
+	linkedSessions, err := loadAssignmentLinkedSessions(config.DB, scoreAssignmentRow{
 		ID:                        assignment.ID,
 		LinkedAttendanceSessionID: assignment.LinkedAttendanceSessionID,
 		AttendanceCondition:       assignment.AttendanceCondition,
@@ -1482,7 +1490,7 @@ func SubmitGroupScoreHandler(c fiber.Ctx) error {
 			sessionIDs = append(sessionIDs, session.ID)
 		}
 
-		attendanceMap, err := loadAttendanceStatusMap(sessionIDs, targetStudentIDs)
+		attendanceMap, err := loadAttendanceStatusMap(config.DB, sessionIDs, targetStudentIDs)
 		if err != nil {
 			return c.Status(500).JSON(fiber.Map{"success": false, "message": "Failed to load attendance records"})
 		}

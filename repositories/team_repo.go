@@ -869,7 +869,7 @@ func buildCourseOverview(courseID string) (*CourseOverview, error) {
 		if i >= 10 {
 			break
 		}
-		isGroup := a.AssignmentType != "individual" && a.AssignmentType != "assignment"
+		isGroup := a.AssignmentType != "individual" && a.AssignmentType != "assignment" && a.AssignmentType != "quiz"
 		maxScore := assignmentMaxScoreMap[a.ID]
 
 		// Scores for this assignment
@@ -975,7 +975,7 @@ func buildCourseOverview(courseID string) (*CourseOverview, error) {
 	totalExpectedScores := 0
 	totalReceivedScores := 0
 	for _, a := range assignments {
-		isGroup := a.AssignmentType != "individual" && a.AssignmentType != "assignment"
+		isGroup := a.AssignmentType != "individual" && a.AssignmentType != "assignment" && a.AssignmentType != "quiz"
 		if !isGroup {
 			studentSet := map[uint]bool{}
 			for _, sc := range scores {

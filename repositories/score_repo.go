@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ============================================================
@@ -45,7 +46,34 @@ func SubmitScore(score *models.Score) error {
 // that queried for it separately would race with a concurrent grader and could
 // report a "from" value that was never the one being replaced.
 func SubmitScoreReturningPrevious(score *models.Score) (*models.Score, error) {
-	db := config.DB
+	var previous *models.Score
+	err := config.DB.Transaction(func(tx *gorm.DB) error {
+		if err := LockQuizzesForScoring(tx, []uint{score.AssignmentID}); err != nil {
+			return err
+		}
+		var err error
+		previous, err = upsertScoreReturningPrevious(tx, score)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	InvalidateCourseOverviewCacheByAssignment(score.AssignmentID)
+	return previous, nil
+}
+
+// LockQuizzesForScoring serializes score writes with imports. Main scores do
+// not have the database uniqueness constraint that protects sub-item scores.
+func LockQuizzesForScoring(tx *gorm.DB, assignmentIDs []uint) error {
+	if len(assignmentIDs) == 0 {
+		return nil
+	}
+	var quizzes []models.Assignment
+	return tx.Select("id").Where("assignment_type = ? AND id IN ?", "quiz", assignmentIDs).
+		Order("id").Clauses(clause.Locking{Strength: "UPDATE"}).Find(&quizzes).Error
+}
+
+func upsertScoreReturningPrevious(db *gorm.DB, score *models.Score) (*models.Score, error) {
 	now := time.Now()
 	score.GradedAt = &now
 	score.Status = "graded"
@@ -75,20 +103,30 @@ func SubmitScoreReturningPrevious(score *models.Score) (*models.Score, error) {
 		if err := db.Save(&existing).Error; err != nil {
 			return nil, err
 		}
-		InvalidateCourseOverviewCacheByAssignment(score.AssignmentID)
 		return &previous, nil
 	}
 
 	if err := db.Create(score).Error; err != nil {
 		return nil, err
 	}
-	InvalidateCourseOverviewCacheByAssignment(score.AssignmentID)
 	return nil, nil
 }
 
 func BulkUpsertScores(scores []models.Score) error {
-	db := config.DB
-	err := db.Transaction(func(tx *gorm.DB) error {
+	seenAssignments := make(map[uint]struct{})
+	assignmentIDs := make([]uint, 0, 1)
+	for _, score := range scores {
+		if _, seen := seenAssignments[score.AssignmentID]; seen {
+			continue
+		}
+		seenAssignments[score.AssignmentID] = struct{}{}
+		assignmentIDs = append(assignmentIDs, score.AssignmentID)
+	}
+	err := config.DB.Transaction(func(tx *gorm.DB) error {
+		if err := LockQuizzesForScoring(tx, assignmentIDs); err != nil {
+			return err
+		}
+
 		now := time.Now()
 		for i := range scores {
 			scores[i].GradedAt = &now
@@ -137,13 +175,8 @@ func BulkUpsertScores(scores []models.Score) error {
 	// Every distinct assignment is invalidated rather than assuming the batch
 	// shares one course — nothing in the signature guarantees that, and the
 	// cost is one deduplicated lookup per assignment.
-	seenAssignments := make(map[uint]struct{}, len(scores))
-	for _, score := range scores {
-		if _, done := seenAssignments[score.AssignmentID]; done {
-			continue
-		}
-		seenAssignments[score.AssignmentID] = struct{}{}
-		InvalidateCourseOverviewCacheByAssignment(score.AssignmentID)
+	for _, assignmentID := range assignmentIDs {
+		InvalidateCourseOverviewCacheByAssignment(assignmentID)
 	}
 	return nil
 }

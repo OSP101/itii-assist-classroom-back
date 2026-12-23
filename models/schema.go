@@ -275,7 +275,7 @@ type Assignment struct {
 	CourseID                  string     `gorm:"type:varchar(21);not null;index" json:"course_id"`
 	Name                      string     `gorm:"type:varchar(255);not null" json:"name"`
 	Description               string     `gorm:"type:text" json:"description"`
-	AssignmentType            string     `gorm:"type:varchar(50);default:'individual'" json:"assignment_type"` // individual, permanent_group, weekly_group, assignment
+	AssignmentType            string     `gorm:"type:varchar(50);default:'individual'" json:"assignment_type"` // individual, permanent_group, weekly_group, assignment, quiz
 	WeekNumber                *int       `gorm:"" json:"week_number,omitempty"`
 	LinkedAttendanceSessionID *uint      `gorm:"index" json:"linked_attendance_session_id,omitempty"`
 	AttendanceCondition       string     `gorm:"type:varchar(10);default:'or'" json:"attendance_condition"` // and, or
